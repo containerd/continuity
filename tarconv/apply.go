@@ -205,6 +205,20 @@ func Apply(w *erofs.Writer, r io.Reader, opts ...Option) error {
 	// whiteout and made opaque.
 	var whiteouts whiteoutSet
 
+	// added records the paths this layer wrote in merge mode, so an opaque
+	// marker removes only the entries of earlier layers, wherever it appears
+	// in the layer.
+	var added layerPaths
+
+	// opaqueDirs records the directories an opaque marker cleared, so a layer
+	// repeating a marker cannot make each one walk the directory again.
+	var opaqueDirs map[string]struct{}
+
+	if cfg.whiteouts == whiteoutMerge {
+		added = make(layerPaths)
+		opaqueDirs = make(map[string]struct{})
+	}
+
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -232,8 +246,11 @@ func Apply(w *erofs.Writer, r io.Reader, opts ...Option) error {
 			if base == opaqueWhiteout {
 				switch cfg.whiteouts {
 				case whiteoutMerge:
-					if err := removeChildren(w, dir); err != nil {
-						return fmt.Errorf("tarconv: opaque %s: %w", dir, err)
+					if _, ok := opaqueDirs[dir]; !ok {
+						opaqueDirs[dir] = struct{}{}
+						if err := removeLower(w, dir, added); err != nil {
+							return fmt.Errorf("tarconv: opaque %s: %w", dir, err)
+						}
 					}
 				case whiteoutConvert:
 					if err := setOpaqueXattr(w, dir, hdr); err != nil {
@@ -290,6 +307,10 @@ func Apply(w *erofs.Writer, r io.Reader, opts ...Option) error {
 			if err := whiteouts.recreateAbove(w, p); err != nil {
 				return fmt.Errorf("tarconv: %s: %w", p, err)
 			}
+		}
+
+		if cfg.whiteouts == whiteoutMerge {
+			added.add(p)
 		}
 
 		// --- Normal entry dispatch ---
@@ -488,10 +509,25 @@ func setOpaqueXattr(w *erofs.Writer, dir string, hdr *archivetar.Header) error {
 	return w.Setxattr(dir, overlayOpaqueXattr, "y")
 }
 
-// removeChildren removes all descendants of dir from w, keeping dir itself.
-// Used by WithMerge for opaque directories, which hide the lower layers'
-// contents of a directory without removing the directory.
-func removeChildren(w *erofs.Writer, dir string) error {
+// layerPaths holds the paths a layer wrote, with the directories created as
+// the parents of its entries.
+type layerPaths map[string]struct{}
+
+// add records the clean, absolute path p and its missing ancestors.
+func (s layerPaths) add(p string) {
+	for p != "/" {
+		if _, ok := s[p]; ok {
+			return
+		}
+		s[p] = struct{}{}
+		p = p[:max(strings.LastIndexByte(p, '/'), 1)]
+	}
+}
+
+// removeLower removes the entries beneath dir that the current layer did not
+// write, keeping dir itself. Used by WithMerge for opaque directories, which
+// hide the lower layers' contents of a directory.
+func removeLower(w *erofs.Writer, dir string, added layerPaths) error {
 	f, err := w.Open(dir)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -512,8 +548,15 @@ func removeChildren(w *erofs.Writer, dir string) error {
 		return err
 	}
 	for _, child := range children {
-		if err := w.RemoveAll(path.Join(dir, child.Name())); err != nil {
-			return err
+		p := path.Join(dir, child.Name())
+		if _, ok := added[p]; !ok {
+			if err := w.RemoveAll(p); err != nil {
+				return err
+			}
+		} else if child.IsDir() {
+			if err := removeLower(w, p, added); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
