@@ -48,6 +48,7 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"slices"
 	"strings"
 
 	erofs "github.com/erofs/go-erofs"
@@ -205,6 +206,11 @@ func Apply(w *erofs.Writer, r io.Reader, opts ...Option) error {
 	// whiteout and made opaque.
 	var whiteouts whiteoutSet
 
+	// added records the entries this layer wrote in the directories on the
+	// path of its latest entry in merge mode, so an opaque marker after them
+	// removes only the entries of earlier layers.
+	var added dirEntries
+
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -232,7 +238,7 @@ func Apply(w *erofs.Writer, r io.Reader, opts ...Option) error {
 			if base == opaqueWhiteout {
 				switch cfg.whiteouts {
 				case whiteoutMerge:
-					if err := removeChildren(w, dir); err != nil {
+					if err := removeLower(w, dir, added.names(dir)); err != nil {
 						return fmt.Errorf("tarconv: opaque %s: %w", dir, err)
 					}
 				case whiteoutConvert:
@@ -290,6 +296,10 @@ func Apply(w *erofs.Writer, r io.Reader, opts ...Option) error {
 			if err := whiteouts.recreateAbove(w, p); err != nil {
 				return fmt.Errorf("tarconv: %s: %w", p, err)
 			}
+		}
+
+		if cfg.whiteouts == whiteoutMerge {
+			added.add(dir, base)
 		}
 
 		// --- Normal entry dispatch ---
@@ -488,10 +498,93 @@ func setOpaqueXattr(w *erofs.Writer, dir string, hdr *archivetar.Header) error {
 	return w.Setxattr(dir, overlayOpaqueXattr, "y")
 }
 
-// removeChildren removes all descendants of dir from w, keeping dir itself.
-// Used by WithMerge for opaque directories, which hide the lower layers'
-// contents of a directory without removing the directory.
-func removeChildren(w *erofs.Writer, dir string) error {
+// dirEntries holds, for each directory on the path of a layer's latest
+// entry, the names of the entries the layer wrote in that directory. Tar
+// streams group the entries of a directory together, with the entries of its
+// subdirectories and its opaque marker among them, so the list of a directory
+// is dropped once the stream moves on to a sibling of it.
+type dirEntries struct {
+	stack []dirList
+}
+
+type dirList struct {
+	dir   string
+	names []string
+}
+
+// add records the entry name in the list of dir, which must be clean and
+// absolute. A directory the stream enters without an entry of its own is
+// recorded in the list of its parent.
+func (d *dirEntries) add(dir, name string) {
+	n := len(d.stack)
+	for n > 0 && !inDir(dir, d.stack[n-1].dir) {
+		n--
+	}
+	d.stack = d.stack[:n]
+	if n == 0 {
+		d.push("/")
+	}
+	for top := d.stack[len(d.stack)-1].dir; top != dir; top = d.stack[len(d.stack)-1].dir {
+		start := len(top) + 1
+		if top == "/" {
+			start = 1
+		}
+		end := strings.IndexByte(dir[start:], '/')
+		if end < 0 {
+			end = len(dir)
+		} else {
+			end += start
+		}
+		d.stack[len(d.stack)-1].record(dir[start:end])
+		d.push(dir[:end])
+	}
+	d.stack[len(d.stack)-1].record(name)
+}
+
+// push adds an empty list for dir, reusing the memory of a dropped one.
+func (d *dirEntries) push(dir string) {
+	n := len(d.stack)
+	if n < cap(d.stack) {
+		d.stack = d.stack[:n+1]
+		d.stack[n].dir = dir
+		d.stack[n].names = d.stack[n].names[:0]
+		return
+	}
+	d.stack = append(d.stack, dirList{dir: dir})
+}
+
+// names returns the entries written in dir, or nil if the stream has moved
+// on from dir.
+func (d *dirEntries) names(dir string) []string {
+	for i := len(d.stack) - 1; i >= 0; i-- {
+		if d.stack[i].dir == dir {
+			return d.stack[i].names
+		}
+	}
+	return nil
+}
+
+func (l *dirList) record(name string) {
+	// A directory's own entry comes before the entries beneath it.
+	if n := len(l.names); n > 0 && l.names[n-1] == name {
+		return
+	}
+	l.names = append(l.names, name)
+}
+
+// inDir reports whether the clean, absolute path p is dir or beneath it.
+func inDir(p, dir string) bool {
+	if dir == "/" || p == dir {
+		return true
+	}
+	return strings.HasPrefix(p, dir) && p[len(dir)] == '/'
+}
+
+// removeLower removes the children of dir, keeping dir itself and the
+// children named in keep. Used by WithMerge for opaque directories, which
+// hide the lower layers' contents of a directory: keep holds the entries the
+// current layer wrote in dir before the opaque marker.
+func removeLower(w *erofs.Writer, dir string, keep []string) error {
 	f, err := w.Open(dir)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -512,6 +605,9 @@ func removeChildren(w *erofs.Writer, dir string) error {
 		return err
 	}
 	for _, child := range children {
+		if slices.Contains(keep, child.Name()) {
+			continue
+		}
 		if err := w.RemoveAll(path.Join(dir, child.Name())); err != nil {
 			return err
 		}

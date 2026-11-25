@@ -796,6 +796,55 @@ func TestMergeOpaqueDir(t *testing.T) {
 	}
 }
 
+// TestMergeOpaqueAfterEntries verifies that an opaque marker keeps the
+// entries its layer wrote in the directory before the marker, including
+// subdirectories with or without an entry of their own, and removes the lower
+// layers' entries.
+func TestMergeOpaqueAfterEntries(t *testing.T) {
+	layer1 := makeTar(t, func(tw *tar.Writer) {
+		tw.WriteHeader(&tar.Header{Typeflag: tar.TypeDir, Name: "lib/", Mode: 0o755, ModTime: epoch})
+		tw.WriteHeader(&tar.Header{Typeflag: tar.TypeDir, Name: "lib/-dir/", Mode: 0o755, ModTime: epoch})
+		tw.WriteHeader(&tar.Header{Typeflag: tar.TypeReg, Name: "lib/-dir/old.so", Size: 3, Mode: 0o644, ModTime: epoch})
+		tw.Write([]byte("old"))
+		tw.WriteHeader(&tar.Header{Typeflag: tar.TypeReg, Name: "lib/-new.so", Size: 3, Mode: 0o644, ModTime: epoch})
+		tw.Write([]byte("old"))
+		tw.WriteHeader(&tar.Header{Typeflag: tar.TypeReg, Name: "lib/old.so", Size: 3, Mode: 0o644, ModTime: epoch})
+		tw.Write([]byte("old"))
+		tw.WriteHeader(&tar.Header{Typeflag: tar.TypeDir, Name: "lib/sub/", Mode: 0o755, ModTime: epoch})
+		tw.WriteHeader(&tar.Header{Typeflag: tar.TypeReg, Name: "lib/sub/old.so", Size: 3, Mode: 0o644, ModTime: epoch})
+		tw.Write([]byte("old"))
+	})
+	layer2 := makeTar(t, func(tw *tar.Writer) {
+		tw.WriteHeader(&tar.Header{Typeflag: tar.TypeDir, Name: "lib/", Mode: 0o755, ModTime: epoch})
+		// "-" sorts before ".", so these come before the markers.
+		tw.WriteHeader(&tar.Header{Typeflag: tar.TypeDir, Name: "lib/-dir/", Mode: 0o755, ModTime: epoch})
+		tw.WriteHeader(&tar.Header{Typeflag: tar.TypeReg, Name: "lib/-dir/-implicit/f", Size: 1, Mode: 0o644, ModTime: epoch})
+		tw.Write([]byte("f"))
+		tw.WriteHeader(&tar.Header{Typeflag: tar.TypeReg, Name: "lib/-dir/.wh..wh..opq", Size: 0, ModTime: epoch})
+		tw.WriteHeader(&tar.Header{Typeflag: tar.TypeReg, Name: "lib/-dir/z.so", Size: 1, Mode: 0o644, ModTime: epoch})
+		tw.Write([]byte("z"))
+		tw.WriteHeader(&tar.Header{Typeflag: tar.TypeReg, Name: "lib/-implicit/f", Size: 1, Mode: 0o644, ModTime: epoch})
+		tw.Write([]byte("f"))
+		tw.WriteHeader(&tar.Header{Typeflag: tar.TypeReg, Name: "lib/-new.so", Size: 3, Mode: 0o644, ModTime: epoch})
+		tw.Write([]byte("new"))
+		tw.WriteHeader(&tar.Header{Typeflag: tar.TypeReg, Name: "lib/.wh..wh..opq", Size: 0, ModTime: epoch})
+		tw.WriteHeader(&tar.Header{Typeflag: tar.TypeReg, Name: "lib/z.so", Size: 1, Mode: 0o644, ModTime: epoch})
+		tw.Write([]byte("z"))
+	})
+	img := buildMergedImage(t, layer1, layer2)
+	fsckImage(t, img)
+	fsys := openImage(t, img)
+
+	checkNotExist(t, fsys, "lib/old.so")
+	checkNotExist(t, fsys, "lib/sub")
+	checkNotExist(t, fsys, "lib/-dir/old.so")
+	checkFile(t, fsys, "lib/-dir/-implicit/f", "f")
+	checkFile(t, fsys, "lib/-dir/z.so", "z")
+	checkFile(t, fsys, "lib/-implicit/f", "f")
+	checkFile(t, fsys, "lib/-new.so", "new")
+	checkFile(t, fsys, "lib/z.so", "z")
+}
+
 // TestMergeOpaqueDeeplyNested verifies that an opaque marker on a directory
 // removes all descendants at every depth, not just direct children.
 func TestMergeOpaqueDeeplyNested(t *testing.T) {
