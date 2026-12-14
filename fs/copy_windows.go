@@ -71,6 +71,10 @@ func copyFileInfo(fi os.FileInfo, src, name string) error {
 	return nil
 }
 
+func copyFileTimes(fi os.FileInfo, name string) error {
+	return nil
+}
+
 func copyXAttrs(dst, src string, excludes map[string]struct{}, errorHandler XAttrErrorHandler) error {
 	return nil
 }

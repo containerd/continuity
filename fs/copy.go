@@ -198,6 +198,9 @@ func copyDirectory(dst, src string, inodes map[uint64]string, o *copyDirOpts) er
 		if err := copyFileInfo(fileInfo, source, target); err != nil {
 			return fmt.Errorf("failed to copy file info: %w", err)
 		}
+		if err := copyFileTimes(fileInfo, target); err != nil {
+			return fmt.Errorf("failed to copy file info: %w", err)
+		}
 
 		if err := copyXAttrs(target, source, o.xex, o.xeh); err != nil {
 			return fmt.Errorf("failed to copy xattrs: %w", err)
@@ -217,6 +220,11 @@ func copyDirectory(dst, src string, inodes map[uint64]string, o *copyDirOpts) er
 	}
 	if err := dr.Err(); err != nil {
 		return err
+	}
+
+	// Creating entries changes the directory's mtime, so restore it last.
+	if err := copyFileTimes(stat, dst); err != nil {
+		return fmt.Errorf("failed to copy file info for %s: %w", dst, err)
 	}
 
 	if o.dirSync {

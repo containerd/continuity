@@ -24,6 +24,7 @@ import (
 	"runtime"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/containerd/continuity/fs/fstest"
 	"github.com/containerd/continuity/sysx"
@@ -40,6 +41,40 @@ func assertXAttr(t *testing.T, dir, xattr, xval string, xerr error) {
 		t.Errorf("val=%s; expected val=%s", value, xval)
 	case xerr != nil && err != xerr:
 		t.Errorf("val=%s, err=%v; expected err=%v", value, err, xerr)
+	}
+}
+
+func TestCopyDirPreservesMtime(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	if err := fstest.Apply(
+		fstest.CreateDir("subdir", 0o755),
+		fstest.CreateFile("subdir/file", []byte("x"), 0o644),
+	).Apply(src); err != nil {
+		t.Fatal(err)
+	}
+
+	mtimes := map[string]time.Time{
+		".":           time.Unix(42, 0),
+		"subdir":      time.Unix(43, 0),
+		"subdir/file": time.Unix(44, 0),
+	}
+	for name, mtime := range mtimes {
+		if err := os.Chtimes(filepath.Join(src, name), mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := CopyDir(dst, src); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range mtimes {
+		info, err := os.Stat(filepath.Join(dst, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.ModTime(); !got.Equal(want) {
+			t.Errorf("%s: mtime = %v, want %v", name, got, want)
+		}
 	}
 }
 

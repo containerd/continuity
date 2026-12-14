@@ -54,10 +54,6 @@ func copyFileInfo(fi os.FileInfo, src, name string) error {
 		}
 	}
 
-	if err := utimesNano(name, StatAtime(st), StatMtime(st)); err != nil {
-		return fmt.Errorf("failed to utime %s: %w", name, err)
-	}
-
 	return nil
 }
 
