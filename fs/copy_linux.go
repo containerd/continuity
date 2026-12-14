@@ -169,14 +169,6 @@ func copyFileInfo(fi os.FileInfo, src, name string) error {
 		}
 	}
 
-	timespec := []unix.Timespec{
-		unix.NsecToTimespec(syscall.TimespecToNsec(StatAtime(st))),
-		unix.NsecToTimespec(syscall.TimespecToNsec(StatMtime(st))),
-	}
-	if err := unix.UtimesNanoAt(unix.AT_FDCWD, name, timespec, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		return fmt.Errorf("failed to utime %s: %w", name, err)
-	}
-
 	return nil
 }
 

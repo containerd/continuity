@@ -1,4 +1,4 @@
-//go:build !(windows || linux)
+//go:build !windows
 
 /*
    Copyright The containerd Authors.
@@ -19,14 +19,21 @@
 package fs
 
 import (
+	"fmt"
+	"os"
 	"syscall"
 
 	"golang.org/x/sys/unix"
 )
 
-func utimesNano(name string, atime, mtime syscall.Timespec) error {
-	at := unix.NsecToTimespec(atime.Nano())
-	mt := unix.NsecToTimespec(mtime.Nano())
-	utimes := [2]unix.Timespec{at, mt}
-	return unix.UtimesNanoAt(unix.AT_FDCWD, name, utimes[0:], unix.AT_SYMLINK_NOFOLLOW)
+func copyFileTimes(fi os.FileInfo, name string) error {
+	st := fi.Sys().(*syscall.Stat_t)
+	timespec := []unix.Timespec{
+		unix.NsecToTimespec(syscall.TimespecToNsec(StatAtime(st))),
+		unix.NsecToTimespec(syscall.TimespecToNsec(StatMtime(st))),
+	}
+	if err := unix.UtimesNanoAt(unix.AT_FDCWD, name, timespec, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return fmt.Errorf("failed to utime %s: %w", name, err)
+	}
+	return nil
 }
